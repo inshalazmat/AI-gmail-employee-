@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""
+Gmail Watcher for AI Employee
+Monitors Gmail for important unread emails and creates action files in the vault.
+"""
+import os
+import sys
+import time
+import json
+import base64
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.mime.application import MIMEApplication
+from pathlib import Path
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+
+# Configuration
+VAULT_PATH = os.getenv('AI_EMPLOYEE_VAULT', r'C:\Users\Lenovo\silver-tier-gmail-employee')
+CREDENTIALS_PATH = os.getenv('GMAIL_CREDENTIALS', r'C:\Users\Lenovo\credentials.json')
+TOKEN_PATH = os.path.join(VAULT_PATH, 'metadata', 'gmail_token.json')
+CHECK_INTERVAL = int(os.getenv('GMAIL_CHECK_INTERVAL', '120'))  # seconds
+PROCESSED_IDS_FILE = os.path.join(VAULT_PATH, 'metadata', 'gmail_processed_ids.json')
+
+# Ensure metadata directory exists
+os.makedirs(os.path.dirname(TOKEN_PATH), exist_ok=True)
+os.makedirs(os.path.dirname(PROCESSED_IDS_FILE), exist_ok=True)
+
+# Gmail API scopes
+SCOPES = ['https://www.googleapis.com/auth/gmail.modify']
+
+def load_processed_ids():
+    """Load processed email IDs from file."""
+    if os.path.exists(PROCESSED_IDS_FILE):
+        try:
+            with open(PROCESSED_IDS_FILE, 'r') as f:
+                return set(json.load(f))
+        except Exception:
+            return set()
+    return set()
+
+def save_processed_ids(processed_ids):
+    """Save processed email IDs to file."""
+    try:
+        with open(PROCESSED_IDS_FILE, 'w') as f:
+            json.dump(list(processed_ids), f)
+    except Exception as e:
+        print(f"Error saving processed IDs: {e}")
+
+def authenticate_gmail():
+    """Authenticate with Gmail API."""
+    creds = None
+    if os.path.exists(TOKEN_PATH):
+        creds = Credentials.from_authorized_user_file(TOKEN_PATH, SCOPES)
+    # If there are no (valid) credentials, let the user log in.
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not os.path.exists(CREDENTIALS_PATH):
+                print(f"Credentials file not found at {CREDENTIALS_PATH}")
+                print("Please download OAuth 2.0 credentials from Google Cloud Console")
+                sys.exit(1)
+            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_PATH, SCOPES)
+            creds = flow.run_local_server(port=0)
+        # Save the credentials for the next run
+        with open(TOKEN_PATH, 'w') as token:
+            token.write(creds.to_json())
+    return creds
+
+def check_for_new_emails(service, processed_ids):
+    """Check for new important unread emails."""
+    try:
+        # Query for unread important emails
+        results = service.users().messages().list(
+            userId='me',
+            q='is:unread is:important',
+            maxResults=10
+        ).execute()
+        messages = results.get('messages', [])
+
+        new_messages = []
+        for message in messages:
+            if message['id'] not in processed_ids:
+                new_messages.append(message)
+                processed_ids.add(message['id'])
+
+        return new_messages, processed_ids
+    except HttpError as error:
+        print(f'Gmail API error: {error}')
+        return [], processed_ids
+
+def create_action_file(email_msg, vault_path):
+    """Create an action file for the email in Needs_Action folder."""
+    try:
+        # Get full email details
+        msg = service.users().messages().get(
+            userId='me',
+            id=email_msg['id'],
+            format='full'
+        ).execute()
+
+        # Extract headers
+        headers = msg['payload']['headers']
+        subject = next((h['value'] for h in headers if h['name'] == 'Subject'), '(No Subject)')
+        sender = next((h['value'] for h in headers if h['name'] == 'From'), '(Unknown Sender)')
+        date = next((h['value'] for h in headers if h['name'] == 'Date'), '')
+
+        # Extract body (simple version - just get text/plain)
+        body = ''
+        if 'parts' in msg['payload']:
+            for part in msg['payload']['parts']:
+                if part['mimeType'] == 'text/plain':
+                    data = part['body']['data']
+                    body = base64.urlsafe_b64decode(data).decode('utf-8')
+                    break
+        elif msg['payload']['mimeType'] == 'text/plain':
+            data = msg['payload']['body']['data']
+            body = base64.urlsafe_b64decode(data).decode('utf-8')
+
+        # Create action file content
+        action_content = f"""---
+from: {sender}
+subject: {subject}
+date: {date}
+gmail_id: {email_msg['id']}
+---
+
+**Email Received**
+
+From: {sender}
+Subject: {subject}
+Date: {date}
+
+**Body:**
+{body}
+
+---
+*This action file was generated by the Gmail Watcher.*
+*To process this email, move this file to /Plans or create a plan for it.*
+*For sending a reply, create an approval request in /Pending_Approval.*
+"""
+
+        # Create safe filename
+        safe_subject = "".join(c for c in subject if c.isalnum() or c in (' ', '-', '_')).rstrip()
+        timestamp = time.strftime('%Y%m%d_%H%M%S')
+        filename = f"GMAIL_{timestamp}_{safe_subject[:50]}_{email_msg['id'][:8]}.md"
+        filepath = os.path.join(vault_path, 'Needs_Action', filename)
+
+        # Write the file
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write(action_content)
+
+        print(f"Created action file: {filename}")
+        return True
+    except Exception as e:
+        print(f"Error creating action file for email {email_msg['id']}: {e}")
+        return False
+
+def mark_as_read(service, email_id):
+    """Mark the email as read."""
+    try:
+        service.users().messages().modify(
+            userId='me',
+            id=email_id,
+            body={'removeLabelIds': ['UNREAD']}
+        ).execute()
+        print(f"Marked email {email_id} as read")
+    except Exception as e:
+        print(f"Error marking email {email_id} as read: {e}")
+
+def main():
+    """Main watcher loop."""
+    print("Starting Gmail Watcher...")
+    print(f"Vault path: {VAULT_PATH}")
+    print(f"Checking every {CHECK_INTERVAL} seconds")
+
+    # Authenticate
+    try:
+        global service
+        creds = authenticate_gmail()
+        service = build('gmail', 'v1', credentials=creds)
+        print("Gmail authentication successful")
+    except Exception as e:
+        print(f"Failed to authenticate with Gmail: {e}")
+        sys.exit(1)
+
+    # Load processed IDs
+    processed_ids = load_processed_ids()
+    print(f"Loaded {len(processed_ids)} processed email IDs")
+
+    # Main loop
+    while True:
+        try:
+            print(f"Checking for new emails at {time.strftime('%Y-%m-%d %H:%M:%S')}...")
+            new_messages, processed_ids = check_for_new_emails(service, processed_ids)
+
+            if new_messages:
+                print(f"Found {len(new_messages)} new important email(s)")
+                for email_msg in new_messages:
+                    if create_action_file(email_msg, VAULT_PATH):
+                        mark_as_read(service, email_msg['id'])
+                # Save processed IDs after processing
+                save_processed_ids(processed_ids)
+            else:
+                print("No new important emails")
+
+            # Wait before next check
+            time.sleep(CHECK_INTERVAL)
+        except KeyboardInterrupt:
+            print("\nGmail Watcher stopped by user")
+            break
+        except Exception as e:
+            print(f"Unexpected error in Gmail Watcher: {e}")
+            print(f"Retrying in {CHECK_INTERVAL} seconds...")
+            time.sleep(CHECK_INTERVAL)
+
+if __name__ == '__main__':
+    main()
